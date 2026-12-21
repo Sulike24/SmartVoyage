@@ -96,17 +96,56 @@ import pytz
 class ConversationMemory:
     """管理对话记忆的类，包括短期对话、用户偏好和任务上下文"""
 
-    def __init__(self, short_term_limit: int = 10):
+    DEFAULT_USER = "default"  # 未指定 user_id 时使用的默认用户
+
+    def __init__(self, short_term_limit: int = 10, user_id: str = None):
         self.short_term_messages = []  # 短期对话消息列表，最多保留short_term_limit条
         self.user_profile = {}  # 用户偏好，如 {"座位喜好": "二等座", "cabin_type": "经济舱"}
         self.current_task = {}  # 当前任务上下文，如 {"type": "train", "departure_city": "北京", "arrival_city": "上海"}
         self.short_term_limit = short_term_limit  # 短期记忆最大长度
         self.entity_history = []  # 历史提取的关键实体
         self._db_conn = None  # 数据库连接
+        self.user_id = user_id or self.DEFAULT_USER  # 当前用户标识（多用户隔离）
 
     def set_db_connection(self, db_conn):
-        """设置数据库连接（由 ChatService 注入）"""
+        """设置数据库连接（由 ChatService 注入，可以是连接或连接池）"""
         self._db_conn = db_conn
+
+    def switch_user(self, user_id: str):
+        """
+        切换当前用户：清空内存态，从数据库加载该用户的持久化记忆。
+
+        这是多用户隔离的关键：ChatService 是单例，靠本方法在每次请求时
+        把 memory 切到目标用户，从而避免 A 用户看到 B 用户的对话历史。
+        """
+        uid = user_id or self.DEFAULT_USER
+        if uid == self.user_id and self.short_term_messages:
+            return  # 同一用户且已有记忆，无需重复加载
+        self.user_id = uid
+        self.short_term_messages = []
+        self.user_profile = {}
+        self.current_task = {}
+        self.entity_history = []
+        self.load_profile_from_db()
+        self.load_entities_from_db()
+        self.load_messages_from_db()
+
+    def _get_conn(self):
+        """从连接池或长连接取一个连接。连接池对象通过 get_connection() 获取。"""
+        if self._db_conn is None:
+            return None
+        if hasattr(self._db_conn, "get_connection"):
+            return self._db_conn.get_connection()
+        return self._db_conn
+
+    @staticmethod
+    def _maybe_close(conn, pooled: bool):
+        """连接池取出的连接用完要归还（close），长连接则保留"""
+        if pooled and conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
     def _ensure_db(self):
         """确保数据库连接有效，断开则自动重连"""
@@ -197,66 +236,79 @@ class ConversationMemory:
     # ==================== 数据库持久化 ====================
 
     def save_profile_to_db(self):
-        """将用户偏好持久化到数据库（UPSERT）"""
-        if self._db_conn is None:
+        """将当前用户的偏好持久化到数据库（UPSERT，按 user_id 隔离）"""
+        conn = self._get_conn()
+        if conn is None:
             return
+        pooled = conn is not self._db_conn
         try:
-            self._ensure_db()
-            cursor = self._db_conn.cursor()
+            cursor = conn.cursor()
             for key, value in self.user_profile.items():
                 cursor.execute(
-                    "INSERT INTO user_profiles (profile_key, profile_value) "
-                    "VALUES (%s, %s) ON DUPLICATE KEY UPDATE profile_value = %s",
-                    (key, str(value), str(value))
+                    "INSERT INTO user_profiles (user_id, profile_key, profile_value) "
+                    "VALUES (%s, %s, %s) ON DUPLICATE KEY UPDATE profile_value = %s",
+                    (self.user_id, key, str(value), str(value))
                 )
-            self._db_conn.commit()
+            conn.commit()
             cursor.close()
         except Exception as e:
             print(f"保存用户偏好到数据库失败: {e}")
+        finally:
+            self._maybe_close(conn, pooled)
 
     def load_profile_from_db(self):
-        """从数据库加载用户偏好"""
-        if self._db_conn is None:
+        """从数据库加载当前用户的偏好"""
+        conn = self._get_conn()
+        if conn is None:
             return
+        pooled = conn is not self._db_conn
         try:
-            self._ensure_db()
-            cursor = self._db_conn.cursor(dictionary=True)
-            cursor.execute("SELECT profile_key, profile_value FROM user_profiles")
+            cursor = conn.cursor(dictionary=True)
+            cursor.execute(
+                "SELECT profile_key, profile_value FROM user_profiles WHERE user_id = %s",
+                (self.user_id,)
+            )
             rows = cursor.fetchall()
             cursor.close()
             self.user_profile = {row["profile_key"]: row["profile_value"] for row in rows}
         except Exception as e:
             print(f"从数据库加载用户偏好失败: {e}")
+        finally:
+            self._maybe_close(conn, pooled)
 
     def save_entity_to_db(self, intent_type: str, query: str):
-        """将单条查询实体持久化到数据库"""
-        if self._db_conn is None:
+        """将单条查询实体持久化到数据库（按 user_id 隔离）"""
+        conn = self._get_conn()
+        if conn is None:
             return
+        pooled = conn is not self._db_conn
         try:
-            self._ensure_db()
-            cursor = self._db_conn.cursor()
+            cursor = conn.cursor()
             now = datetime.now(pytz.timezone('Asia/Shanghai')).strftime('%Y-%m-%d %H:%M:%S')
             cursor.execute(
-                "INSERT INTO query_history (intent_type, query_content, query_time) "
-                "VALUES (%s, %s, %s)",
-                (intent_type, json.dumps({"query": query}, ensure_ascii=False), now)
+                "INSERT INTO query_history (user_id, intent_type, query_content, query_time) "
+                "VALUES (%s, %s, %s, %s)",
+                (self.user_id, intent_type, json.dumps({"query": query}, ensure_ascii=False), now)
             )
-            self._db_conn.commit()
+            conn.commit()
             cursor.close()
         except Exception as e:
             print(f"保存查询实体到数据库失败: {e}")
+        finally:
+            self._maybe_close(conn, pooled)
 
     def load_entities_from_db(self, limit: int = 20):
-        """从数据库加载查询历史，按时间倒序取最近N条"""
-        if self._db_conn is None:
+        """从数据库加载当前用户的查询历史，按时间倒序取最近N条"""
+        conn = self._get_conn()
+        if conn is None:
             return
+        pooled = conn is not self._db_conn
         try:
-            self._ensure_db()
-            cursor = self._db_conn.cursor(dictionary=True)
+            cursor = conn.cursor(dictionary=True)
             cursor.execute(
                 "SELECT intent_type, query_content, query_time FROM query_history "
-                "ORDER BY query_time DESC LIMIT %s",
-                (limit,)
+                "WHERE user_id = %s ORDER BY query_time DESC LIMIT %s",
+                (self.user_id, limit)
             )
             rows = cursor.fetchall()
             cursor.close()
@@ -276,35 +328,44 @@ class ConversationMemory:
                 })
         except Exception as e:
             print(f"从数据库加载查询历史失败: {e}")
+        finally:
+            self._maybe_close(conn, pooled)
 
     def save_messages_to_db(self):
-        """将短期对话覆盖写入数据库（先删除旧数据，再写入当前列表）"""
-        if self._db_conn is None:
+        """将当前用户的短期对话覆盖写入数据库（只删该用户的旧数据，再写入）"""
+        conn = self._get_conn()
+        if conn is None:
             return
+        pooled = conn is not self._db_conn
         try:
-            self._ensure_db()
-            cursor = self._db_conn.cursor()
-            cursor.execute("DELETE FROM short_term_messages")
+            cursor = conn.cursor()
+            # 关键：DELETE 必须带 user_id，否则会删光其他用户的对话
+            cursor.execute("DELETE FROM short_term_messages WHERE user_id = %s", (self.user_id,))
             for i, msg in enumerate(self.short_term_messages):
                 cursor.execute(
-                    "INSERT INTO short_term_messages (role, content, message_time, message_order) "
-                    "VALUES (%s, %s, %s, %s)",
-                    (msg["role"], msg["content"], msg["timestamp"], i)
+                    "INSERT INTO short_term_messages (user_id, role, content, message_time, message_order) "
+                    "VALUES (%s, %s, %s, %s, %s)",
+                    (self.user_id, msg["role"], msg["content"], msg["timestamp"], i)
                 )
-            self._db_conn.commit()
+            conn.commit()
             cursor.close()
         except Exception as e:
             print(f"保存短期对话到数据库失败: {e}")
+        finally:
+            self._maybe_close(conn, pooled)
 
     def load_messages_from_db(self):
-        """从数据库加载短期对话"""
-        if self._db_conn is None:
+        """从数据库加载当前用户的短期对话"""
+        conn = self._get_conn()
+        if conn is None:
             return
+        pooled = conn is not self._db_conn
         try:
-            self._ensure_db()
-            cursor = self._db_conn.cursor(dictionary=True)
+            cursor = conn.cursor(dictionary=True)
             cursor.execute(
-                "SELECT role, content, message_time FROM short_term_messages ORDER BY message_order ASC"
+                "SELECT role, content, message_time FROM short_term_messages "
+                "WHERE user_id = %s ORDER BY message_order ASC",
+                (self.user_id,)
             )
             rows = cursor.fetchall()
             cursor.close()
@@ -314,18 +375,23 @@ class ConversationMemory:
             ]
         except Exception as e:
             print(f"从数据库加载短期对话失败: {e}")
+        finally:
+            self._maybe_close(conn, pooled)
 
     def clear_all_from_db(self):
-        """清空数据库中所有记忆数据"""
-        if self._db_conn is None:
+        """只清空当前用户在数据库中的记忆数据"""
+        conn = self._get_conn()
+        if conn is None:
             return
+        pooled = conn is not self._db_conn
         try:
-            self._ensure_db()
-            cursor = self._db_conn.cursor()
-            cursor.execute("DELETE FROM short_term_messages")
-            cursor.execute("DELETE FROM query_history")
-            cursor.execute("DELETE FROM user_profiles")
-            self._db_conn.commit()
+            cursor = conn.cursor()
+            cursor.execute("DELETE FROM short_term_messages WHERE user_id = %s", (self.user_id,))
+            cursor.execute("DELETE FROM query_history WHERE user_id = %s", (self.user_id,))
+            cursor.execute("DELETE FROM user_profiles WHERE user_id = %s", (self.user_id,))
+            conn.commit()
             cursor.close()
         except Exception as e:
             print(f"清空数据库记忆失败: {e}")
+        finally:
+            self._maybe_close(conn, pooled)

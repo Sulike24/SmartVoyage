@@ -161,25 +161,29 @@ CREATE TABLE hotels (
 CREATE TABLE IF NOT EXISTS user_profiles (
     profile_key VARCHAR(50) NOT NULL COMMENT '偏好键名',
     profile_value VARCHAR(200) NOT NULL COMMENT '偏好值',
+    user_id VARCHAR(64) NOT NULL DEFAULT 'default' COMMENT '用户标识（多用户隔离）',
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
-    PRIMARY KEY (profile_key)
+    PRIMARY KEY (user_id, profile_key)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='用户偏好';
 
 -- ==================== 查询历史表 ====================
 CREATE TABLE IF NOT EXISTS query_history (
     id INT AUTO_INCREMENT PRIMARY KEY COMMENT '主键',
+    user_id VARCHAR(64) NOT NULL DEFAULT 'default' COMMENT '用户标识（多用户隔离）',
     intent_type VARCHAR(30) NOT NULL COMMENT '意图类型：weather/flight/train等',
     query_content TEXT NOT NULL COMMENT '查询内容JSON',
     query_time DATETIME NOT NULL COMMENT '查询时间',
-    INDEX idx_time (query_time)
+    INDEX idx_user_time (user_id, query_time)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='查询历史';
 
 -- ==================== 短期对话表 ====================
 CREATE TABLE IF NOT EXISTS short_term_messages (
     id INT AUTO_INCREMENT PRIMARY KEY COMMENT '主键',
+    user_id VARCHAR(64) NOT NULL DEFAULT 'default' COMMENT '用户标识（多用户隔离）',
     role VARCHAR(10) NOT NULL COMMENT '消息角色：user 或 assistant',
     content TEXT NOT NULL COMMENT '消息内容',
     message_time VARCHAR(10) NOT NULL COMMENT '时间戳 HH:MM:SS',
     message_order INT NOT NULL COMMENT '消息顺序号',
-    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间'
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+    INDEX idx_user_order (user_id, message_order)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='短期对话';

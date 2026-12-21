@@ -292,23 +292,25 @@ class ChatService:
 
     def _init_db_and_load_memory(self):
         """
-        初始化数据库连接，并从数据库加载持久化记忆
+        初始化数据库连接池，并加载默认用户的持久化记忆
 
-        启动流程：
-        1. 创建 MySQL 连接，注入到 memory 实例
-        2. 从数据库加载用户偏好、查询历史、短期对话
+        用连接池替代单一长连接：FastAPI 是异步并发的，多个请求同时写记忆时
+        共享一个 mysql.connector 连接并不安全。连接池每次取独立连接、用完归还。
         """
+        self.current_user_id = getattr(self, "current_user_id", self.memory.DEFAULT_USER)
         try:
-            db_conn = mysql.connector.connect(
+            self.db_pool = mysql.connector.pooling.MySQLConnectionPool(
+                pool_name="sv_memory_pool",
+                pool_size=5,
                 host=conf.host,
                 user=conf.user,
                 password=conf.password,
                 database=conf.database
             )
-            self.memory.set_db_connection(db_conn)
-            logger.info("数据库连接初始化成功")
+            self.memory.set_db_connection(self.db_pool)
+            logger.info("数据库连接池初始化成功(pool_size=5)")
 
-            # 从数据库恢复记忆数据
+            # 从数据库恢复默认用户的记忆数据
             self.memory.load_profile_from_db()
             self.memory.load_entities_from_db()
             self.memory.load_messages_from_db()
@@ -320,8 +322,29 @@ class ChatService:
             logger.info(f"记忆加载完成: 偏好={len(self.memory.user_profile)}项, "
                         f"历史={len(self.memory.entity_history)}条, 对话={len(self.memory.short_term_messages)}条")
         except Exception as e:
-            logger.warning(f"数据库连接初始化失败: {e}")
+            logger.warning(f"数据库连接池初始化失败: {e}")
+            self.db_pool = None
             self.memory.set_db_connection(None)
+
+    def switch_user(self, user_id: str):
+        """
+        切换当前请求的用户，加载其记忆。
+
+        多用户隔离的关键：ChatService 是单例，靠本方法在每次请求入口
+        把 memory 切到目标用户，避免 A 用户看到 B 用户的对话历史。
+        """
+        uid = user_id or self.memory.DEFAULT_USER
+        if uid == self.current_user_id:
+            return  # 已是该用户，无需切换
+        self.current_user_id = uid
+        self.memory.switch_user(uid)
+        # 同步重置对话态，避免残留上一个用户的内容
+        self.messages = [{"role": m["role"], "content": m["content"]}
+                         for m in self.memory.short_term_messages]
+        self.conversation_history = ""
+        for m in self.memory.short_term_messages:
+            self.conversation_history += f"\n{m['role']}: {m['content']}"
+        logger.info(f"已切换到用户: {uid}")
 
     async def _fetch_weather_for_attraction(self, query_str: str) -> str:
         """
@@ -369,16 +392,18 @@ class ChatService:
             logger.warning(f"查询景点天气失败: {e}")
             return ""
 
-    def update_user_profile(self, profile: dict):
+    def update_user_profile(self, profile: dict, user_id: str = None):
         """
-        更新用户偏好设置，由前端 API 直接调用
+        更新指定用户的偏好设置，由前端 API 直接调用
 
         参数：
             profile (dict): 用户偏好键值对，如 {"seat_type": "二等座", "cabin_type": "经济舱"}
                            会合并到现有偏好中（新增/覆盖），不会删除已有项
+            user_id (str): 用户标识，不传则用 default
         """
+        self.switch_user(user_id)
         self.memory.update_profile(profile)
-        logger.info(f"更新用户偏好: {profile}")
+        logger.info(f"更新用户 {self.current_user_id} 偏好: {profile}")
 
     def intent_agent(self, user_input: str):
         """
@@ -716,9 +741,10 @@ class ChatService:
 
         return final_response
 
-    async def chat(self, user_input: str) -> str:
+    async def chat(self, user_input: str, user_id: str = None) -> str:
         """
         处理用户输入的主方法 —— 整个对话流程的入口
+        （user_id 用于多用户记忆隔离，不传则用 default）
 
         完整流程：
         1. 记录用户消息到记忆中
@@ -739,6 +765,9 @@ class ChatService:
             service = ChatService()
             response = await service.chat("北京明天天气怎么样？")
         """
+        # 多用户隔离：先把 memory 切到目标用户
+        self.switch_user(user_id)
+
         # 将用户消息保存到记忆中（短期记忆、对话历史等）
         self.memory.add_message("user", user_input)
         self.messages.append({"role": "user", "content": user_input})
@@ -845,18 +874,13 @@ class ChatService:
             })
         return cards
 
-    def get_memory_state(self) -> dict:
+    def get_memory_state(self, user_id: str = None) -> dict:
         """
-        获取当前记忆状态的摘要信息（用于调试和展示）
-
-        返回值：
-            dict: 包含以下信息：
-                - short_term_messages: 最近5条对话消息
-                - user_profile: 用户偏好
-                - current_task: 当前任务上下文
-                - entity_history: 最近5条实体记录
+        获取指定用户的记忆状态摘要（用于调试和展示）
         """
+        self.switch_user(user_id)
         return {
+            "user_id": self.current_user_id,
             "short_term_messages": [
                 {"role": "用户" if m["role"] == "user" else "助手", "content": m["content"], "timestamp": m["timestamp"]}
                 for m in self.memory.short_term_messages[-5:]
@@ -866,20 +890,21 @@ class ChatService:
             "entity_history": self.memory.entity_history[-5:]
         }
 
-    def clear_memory(self):
+    def clear_memory(self, user_id: str = None):
         """
-        清空所有记忆（短期记忆、用户偏好、任务上下文等）
+        清空指定用户的记忆（短期记忆、用户偏好、任务上下文等）
 
-        用户输入 'clear' 命令时调用，用于重置对话状态。
-        memory.clear() 内部会自动清理数据库中的持久化数据。
+        只清该用户的数据，不影响其他用户。
         """
+        self.switch_user(user_id)
         self.memory.clear()
         self.messages.clear()
         self.conversation_history = ""
 
-    async def chat_stream(self, user_input: str):
+    async def chat_stream(self, user_input: str, user_id: str = None):
         """
         流式处理用户输入的主方法 —— 与普通 chat 方法流程相同，但最终回复通过 yield 逐字返回
+        （user_id 用于多用户记忆隔离，不传则用 default）
 
         完整流程：
         1. 记录用户消息到记忆中
@@ -895,6 +920,9 @@ class ChatService:
         Yields：
             str: 助手回复的文本片段
         """
+        # 多用户隔离：先把 memory 切到目标用户
+        self.switch_user(user_id)
+
         self.memory.add_message("user", user_input)
         self.messages.append({"role": "user", "content": user_input})
         self.conversation_history += f"\nUser: {user_input}"
