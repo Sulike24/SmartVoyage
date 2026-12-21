@@ -1,0 +1,44 @@
+# SmartVoyage 运行依赖
+# 版本取自 2026-12-13 实测跑通的 .venv，重建环境请严格按此清单，勿随意升级。
+#
+# 三个硬约束（升级即坏，已踩过）：
+#   mcp==1.18.0        —— 2.x 把 FastMCP 改名为 MCPServer，langchain_mcp_adapters 导入直接报错
+#   pydantic==2.11.7   —— 2.14 删除了内部符号 eval_type_backport，mcp 1.18 会 ImportError
+#   python-a2a==0.5.4  —— 本项目 utils/mcp_tools.py 针对其 to_langchain_tool 缺陷做了适配
+#
+# 安装：
+#   uv venv .venv && uv pip install -r requirements.txt
+# 或：
+#   python -m venv .venv && .venv/Scripts/pip install -r requirements.txt
+
+# ---- A2A + MCP 框架 ----
+python-a2a==0.5.4
+mcp==1.18.0
+pydantic==2.11.7
+pydantic_core==2.33.2
+
+# ---- LLM 与编排 ----
+langchain==0.3.26
+langchain-core==0.3.72
+langchain-openai==0.3.28
+langchain-mcp-adapters==0.1.11
+openai==1.109.1
+
+# ---- Web 服务 ----
+fastapi==0.116.1
+uvicorn==0.35.0
+starlette==0.47.3
+sse-starlette==3.0.3
+python-multipart==0.0.34
+
+# ---- 数据与工具 ----
+mysql-connector-python==9.4.0
+requests==2.34.2
+httpx==0.29.0
+pytz==2026.6
+python-dotenv==1.2.4
+
+# ---- 可选：仅旅游团语义检索（tour_group）需要 ----
+# 不装时 mcp_trip_server 会自动降级，租车/保险/酒店/票务均不受影响；
+# 装了还需要本地 Milvus 在 19530 端口运行。
+# pymilvus==2.5.0

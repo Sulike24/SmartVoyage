@@ -1,0 +1,31 @@
+# ===== 密钥与环境（绝不入库）=====
+.env
+.env.*
+
+# ===== 虚拟环境 =====
+.venv/
+venv/
+env/
+
+# ===== Python 缓存 =====
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# ===== IDE 配置（含本地路径，不入库）=====
+.idea/
+.vscode/
+*.iml
+
+# ===== 日志与临时产物 =====
+logs/
+*.log
+.workbuddy/tmp/
+tmp/
+
+# ===== 操作系统 =====
+.DS_Store
+Thumbs.db
