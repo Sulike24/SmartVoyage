@@ -186,21 +186,39 @@ class HotelService:
                                f"{('（房型：' + room_type + '）') if room_type else ''}，请先调用 query_hotel 确认酒店名称与房型。"
                 }, ensure_ascii=False)
 
-            # 2. 库存校验
-            if row["remaining_rooms"] < number:
+            # 2+3. 原子扣减库存（防超卖）
+            # 关键：不能用"先 SELECT 查库存判断、再 UPDATE 扣减"——两步之间无锁，
+            # 并发下多个线程会同时读到旧库存、都判断通过，导致超卖（库存变负）。
+            # 改为一条带条件的 UPDATE：只有剩余房间 >= number 才会扣减成功。
+            # MySQL 的 UPDATE 是行级原子操作，rowcount 即"是否抢到库存"。
+            cursor.execute(
+                "UPDATE hotels SET remaining_rooms = remaining_rooms - %s "
+                "WHERE id = %s AND remaining_rooms >= %s",
+                [number, row["id"], number]
+            )
+            if cursor.rowcount != 1:
+                # 没抢到：库存已被其他请求扣走。回滚并如实返回
+                self.conn.rollback()
                 cursor.close()
+                # 查一下当前真实剩余，给出友好提示
+                cur2 = self.conn.cursor(dictionary=True)
+                cur2.execute("SELECT remaining_rooms FROM hotels WHERE id = %s", [row["id"]])
+                fresh = cur2.fetchone()
+                cur2.close()
+                left = fresh["remaining_rooms"] if fresh else 0
                 return json.dumps({
                     "status": "no_data",
-                    "message": f"「{row['hotel_name']}」{row['room_type']} 仅剩 "
-                               f"{row['remaining_rooms']} 间，无法预订 {number} 间。"
+                    "message": f"「{row['hotel_name']}」{row['room_type']} 当前仅剩 "
+                               f"{left} 间，无法预订 {number} 间。"
                 }, ensure_ascii=False)
 
-            # 3. 扣减库存
-            cursor.execute(
-                "UPDATE hotels SET remaining_rooms = remaining_rooms - %s WHERE id = %s",
-                [number, row["id"]]
-            )
             self.conn.commit()
+            # 扣减后重新读取真实剩余，避免用 SELECT 时的旧值回显
+            cur2 = self.conn.cursor(dictionary=True)
+            cur2.execute("SELECT remaining_rooms FROM hotels WHERE id = %s", [row["id"]])
+            fresh = cur2.fetchone()
+            cur2.close()
+            remaining_after = fresh["remaining_rooms"] if fresh else row["remaining_rooms"] - number
 
             # 4. 生成订单信息
             order_no = "HT" + datetime.now().strftime("%Y%m%d%H%M%S") + \
@@ -225,7 +243,7 @@ class HotelService:
                 "rooms": number,
                 "price_per_night": float(row["price_per_night"]),
                 "total_price": total,
-                "remaining_after": row["remaining_rooms"] - number
+                "remaining_after": remaining_after
             }
             cursor.close()
             logger.info(f"酒店预订成功: {order_no}, 总额 {total}")
